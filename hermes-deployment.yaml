@@ -1,0 +1,223 @@
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hermes
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hermes-data
+  namespace: hermes
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 5Gi
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hermes-agent
+  namespace: hermes
+  labels:
+    app: hermes-agent
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate          # never run two instances sharing the same PVC
+  selector:
+    matchLabels:
+      app: hermes-agent
+  template:
+    metadata:
+      labels:
+        app: hermes-agent
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "3903"
+        prometheus.io/path: "/metrics"
+    spec:
+      nodeSelector:
+        role: gateway        # pins to cutiepi-1
+
+      containers:
+
+        # ── Hermes Agent ─────────────────────────────────────────────────────
+        # Image: ghcr.io/xmbshwll/hermes-agent-docker — verified ARM64
+        # Command: hermes gateway run (do not use the Helm chart — see README)
+        - name: hermes-agent
+          image: ghcr.io/xmbshwll/hermes-agent-docker:v2026.3.30
+          command: ["hermes"]
+          args: ["gateway", "run"]
+          env:
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: hermes-secrets
+                  key: ANTHROPIC_API_KEY
+            - name: HERMES_HOME
+              value: /data/hermes
+          volumeMounts:
+            - name: hermes-data
+              mountPath: /data/hermes
+          resources:
+            requests:
+              memory: "512Mi"
+              cpu: "500m"
+            limits:
+              memory: "3Gi"
+              cpu: "2000m"
+
+        # ── Log exporter sidecar ─────────────────────────────────────────────
+        # Tails gateway.log and exposes Prometheus-compatible metrics on :3903
+        # Uses python:3.12-slim — verified ARM64, no external dependencies
+        # Note: mtail has no verified ARM64 image; this Python approach is preferred
+        - name: log-exporter
+          image: python:3.12-slim
+          command: ["python3", "-c"]
+          args:
+            - |
+              import re, time, http.server, threading, os
+
+              LOG = "/data/hermes/logs/gateway.log"
+              PORT = 3903
+
+              counts = {
+                "messages_received": 0,
+                "responses_sent": 0,
+                "errors": 0,
+                "gateway_starts": 0,
+                "sessions_expired": 0,
+                "memory_flushes": 0,
+              }
+              response_chars_total = [0]
+
+              patterns = [
+                (re.compile(r"Flushing (?:text|photo) batch agent:main:"), "messages_received"),
+                (re.compile(r"Sending response"), "responses_sent"),
+                (re.compile(r"ERROR"), "errors"),
+                (re.compile(r"Starting Hermes Gateway"), "gateway_starts"),
+                (re.compile(r"Session \S+ expired"), "sessions_expired"),
+                (re.compile(r"Pre-reset memory flush completed"), "memory_flushes"),
+              ]
+              chars_pat = re.compile(r"Sending response \((\d+) chars\)")
+
+              def tail():
+                while not os.path.exists(LOG):
+                  time.sleep(5)
+                with open(LOG, "r") as f:
+                  f.seek(0, 2)
+                  while True:
+                    line = f.readline()
+                    if not line:
+                      time.sleep(1)
+                      continue
+                    for pat, key in patterns:
+                      if pat.search(line):
+                        counts[key] += 1
+                    m = chars_pat.search(line)
+                    if m:
+                      response_chars_total[0] += int(m.group(1))
+
+              def metrics():
+                lines = [
+                  "# HELP hermes_messages_received_total Total messages received from users",
+                  "# TYPE hermes_messages_received_total counter",
+                  f"hermes_messages_received_total {counts['messages_received']}",
+                  "# HELP hermes_responses_sent_total Total responses sent to users",
+                  "# TYPE hermes_responses_sent_total counter",
+                  f"hermes_responses_sent_total {counts['responses_sent']}",
+                  "# HELP hermes_errors_total Total errors logged",
+                  "# TYPE hermes_errors_total counter",
+                  f"hermes_errors_total {counts['errors']}",
+                  "# HELP hermes_gateway_starts_total Total gateway start events",
+                  "# TYPE hermes_gateway_starts_total counter",
+                  f"hermes_gateway_starts_total {counts['gateway_starts']}",
+                  "# HELP hermes_sessions_expired_total Total sessions expired",
+                  "# TYPE hermes_sessions_expired_total counter",
+                  f"hermes_sessions_expired_total {counts['sessions_expired']}",
+                  "# HELP hermes_memory_flushes_total Total memory flush events",
+                  "# TYPE hermes_memory_flushes_total counter",
+                  f"hermes_memory_flushes_total {counts['memory_flushes']}",
+                  "# HELP hermes_response_chars_total Total characters sent in responses",
+                  "# TYPE hermes_response_chars_total counter",
+                  f"hermes_response_chars_total {response_chars_total[0]}",
+                ]
+                return "\n".join(lines) + "\n"
+
+              class Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                  body = metrics().encode()
+                  self.send_response(200)
+                  self.send_header("Content-Type", "text/plain; version=0.0.4")
+                  self.end_headers()
+                  self.wfile.write(body)
+                def log_message(self, *a):
+                  pass
+
+              threading.Thread(target=tail, daemon=True).start()
+              print(f"Log exporter listening on :{PORT}")
+              http.server.HTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+          ports:
+            - name: metrics
+              containerPort: 3903
+          volumeMounts:
+            - name: hermes-data
+              mountPath: /data/hermes
+              readOnly: true
+          resources:
+            requests:
+              memory: "32Mi"
+              cpu: "50m"
+            limits:
+              memory: "128Mi"
+              cpu: "200m"
+
+      volumes:
+        - name: hermes-data
+          persistentVolumeClaim:
+            claimName: hermes-data
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hermes-agent-svc
+  namespace: hermes
+  labels:
+    app: hermes-agent
+spec:
+  selector:
+    app: hermes-agent
+  ports:
+    - name: metrics
+      port: 3903
+      targetPort: 3903
+  type: ClusterIP
+
+---
+# ServiceMonitor — tells Prometheus to scrape the log exporter sidecar
+# The release label must match your kube-prometheus-stack release name
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: hermes-agent
+  namespace: hermes
+  labels:
+    release: prometheus
+spec:
+  namespaceSelector:
+    matchNames:
+      - hermes
+  selector:
+    matchLabels:
+      app: hermes-agent
+  endpoints:
+    - port: metrics
+      interval: 30s
+      path: /metrics

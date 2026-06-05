@@ -1,0 +1,12 @@
+# Never commit secrets
+*.env
+.env*
+secrets.yaml
+*-secrets.yaml
+
+# OS
+.DS_Store
+
+# Helm
+charts/
+*.lock
